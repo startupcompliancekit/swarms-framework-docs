@@ -1,0 +1,244 @@
+---
+title: "AuctionSwarm"
+description: "A routing swarm where every agent bids on a task with a confidence and a cost, and the best-scoring bidders run it"
+icon: "gavel"
+---
+
+## Overview
+
+`AuctionSwarm` hands a task to the agent that says it is best placed to do it. It does not rely on a boss model to guess which agent fits. Every agent in the pool bids for the task, a scoring function ranks the bids, and the `top_k` highest-scoring agents run the task.
+
+A bid is a pair of numbers returned through a forced `bid` tool call:
+
+- `confidence`: from 0 (no chance) to 1 (certain) that the agent can do the task well.
+- `estimated_cost`: a relative cost where 1.0 is average, lower is cheaper or faster, and higher is dearer or slower.
+
+By default a bid scores as `confidence / estimated_cost`.
+
+<Note>
+`AuctionSwarm` is not exported from the top-level `swarms` package. Import it from its module: `from swarms.structs.auction_swarm import AuctionSwarm`.
+</Note>
+
+```mermaid
+graph TD
+    A[Task] --> B[Broadcast to every agent]
+    B --> C[Each agent calls bid with confidence and estimated_cost]
+    C --> D[Score every bid]
+    D --> E[Top k bidders run the task]
+    E --> F[Keep the best-scoring result that did not fail]
+```
+
+## How a run works
+
+1. The conversation is cleared and the task is added to it as the `User` turn.
+2. If `auto_equip` is on, the `bid` tool is added to each agent that does not already carry it.
+3. Every agent receives a bidding prompt that contains the task and runs concurrently. The prompt asks it to call `bid(confidence, estimated_cost)`.
+4. The `bid` tool is removed again from every agent, so a winner's real run does not call `bid` instead of answering.
+5. Every agent is reset to a fresh conversation so the bidding prompt does not leak into the real run.
+6. Bids are scored with `scoring` and sorted, highest first. When `print_on` is true, a bids panel is printed.
+7. The first `top_k` agents run the original task concurrently.
+8. The response of the highest-scoring winner that did not raise is the result. If `top_k` is greater than 1, the other successful responses are added to the conversation just before it.
+
+## Bid parsing
+
+A bid that cannot be read is not an error. It counts as `(0.0, 1.0)`, so that agent scores 0 and normally loses. This applies when the agent raised while bidding, returned no tool call, returned arguments that are not valid JSON, returned a string longer than 10,000 characters, or returned a non-finite number.
+
+Readable bids are normalized before scoring:
+
+- `confidence` is clamped into the range 0 to 1.
+- `estimated_cost` is raised to at least `1e-6`, so a zero or negative cost never divides by zero.
+
+## Attributes
+
+<ParamField path="name" type="str" default="auction-swarm">
+  Name used in logs, printed panels and the auctioneer line in the conversation
+</ParamField>
+
+<ParamField path="description" type="str" default="Agents bid for tasks; the best bid wins.">
+  Short description of the swarm
+</ParamField>
+
+<ParamField path="agents" type="List[Agent]" default="None">
+  The bidding pool. At least one agent is required
+</ParamField>
+
+<ParamField path="top_k" type="int" default="1">
+  How many of the highest-scoring bidders run the task
+</ParamField>
+
+<ParamField path="scoring" type="str | Callable[[float, float], float]" default="confidence_per_cost">
+  Either the name of a built-in scoring function or a callable that takes `(confidence, estimated_cost)` and returns a number. Higher wins. The only built-in name is `"confidence_per_cost"`
+</ParamField>
+
+<ParamField path="output_type" type="OutputType" default="dict">
+  Format for the returned conversation, such as `"dict"`, `"str"`, `"list"` or `"final"`
+</ParamField>
+
+<ParamField path="verbose" type="bool" default="False">
+  Emit internal log messages
+</ParamField>
+
+<ParamField path="print_on" type="bool" default="True">
+  Print a panel with every bid and a panel naming the winner
+</ParamField>
+
+<ParamField path="auto_equip" type="bool" default="True">
+  Add the `bid` tool to agents that do not carry it, and remove it again after the auction. Turn it off only when your agents already have the `bid` tool in `tools_list_dictionary`
+</ParamField>
+
+**Raises:**
+
+| Exception | Condition |
+|-----------|-----------|
+| `ValueError` | `agents` is empty, `top_k` is less than 1, or `scoring` is a string that is not a built-in name |
+
+## Methods
+
+### run()
+
+Run one auction and execute the winners.
+
+```python
+def run(self, task: str) -> Any
+```
+
+**Parameters:**
+- `task` (str): The task to auction off and execute
+
+**Returns:** The conversation formatted according to `output_type`. It holds the task, a line from the swarm listing every agent's score, any other successful winner responses, and last the winning response.
+
+**Raises:** `RuntimeError` if every one of the `top_k` winners fails.
+
+Each call clears the conversation first, so reusing one swarm does not carry an earlier task forward.
+
+### batch_run()
+
+Run one auction per task, one after another.
+
+```python
+def batch_run(self, tasks: List[str]) -> List[Any]
+```
+
+**Returns:** One result per task, in task order.
+
+### `__call__()`
+
+`swarm(task)` is the same as `swarm.run(task)`.
+
+### usage
+
+A property that returns provider token usage summed over every agent in the pool, as a dict with `input_tokens`, `output_tokens`, `cached_tokens`, `reasoning_tokens` and `total_tokens`.
+
+## Usage examples
+
+### Basic auction
+
+```python
+from swarms import Agent
+from swarms.structs.auction_swarm import AuctionSwarm
+
+coder = Agent(
+    agent_name="Coder",
+    agent_description="Writes and debugs software",
+    system_prompt="You are an expert software engineer.",
+    model_name="gpt-5.4",
+    max_loops=1,
+    print_on=False,
+)
+
+translator = Agent(
+    agent_name="Translator",
+    agent_description="Translates between human languages",
+    system_prompt="You are a professional translator fluent in many languages.",
+    model_name="gpt-5.4",
+    max_loops=1,
+    print_on=False,
+)
+
+swarm = AuctionSwarm(agents=[coder, translator], top_k=1)
+
+result = swarm.run("Translate 'Where is the nearest train station?' into French.")
+print(result)
+```
+
+### Custom scoring
+
+The default score rewards cheap bids. To put quality first, pass your own function. This one squares the confidence and only lightly penalizes cost:
+
+```python
+from swarms import Agent
+from swarms.structs.auction_swarm import AuctionSwarm
+
+
+def quality_first(confidence: float, estimated_cost: float) -> float:
+    return (confidence**2) / (estimated_cost**0.25)
+
+
+writers = [
+    Agent(
+        agent_name="Technical-Writer",
+        agent_description="Precise technical documentation",
+        system_prompt="You write precise technical documentation for engineers.",
+        model_name="gpt-5.4",
+        max_loops=1,
+        print_on=False,
+    ),
+    Agent(
+        agent_name="Educator",
+        agent_description="Explains complex topics to beginners",
+        system_prompt="You explain complex topics to beginners with simple analogies.",
+        model_name="gpt-5.4",
+        max_loops=1,
+        print_on=False,
+    ),
+]
+
+swarm = AuctionSwarm(
+    name="quality-first-auction",
+    agents=writers,
+    top_k=2,
+    scoring=quality_first,
+)
+
+result = swarm.run("Explain how a hash map works in one paragraph.")
+```
+
+With `top_k=2` both writers run. The response of the higher-scoring one that did not fail is the result, and the other response is kept in the conversation just before it.
+
+### Many tasks
+
+```python
+tasks = [
+    "Write a Python function that returns the nth Fibonacci number.",
+    "Give me a simple recipe for a three-ingredient pasta dish.",
+]
+
+results = swarm.batch_run(tasks)
+```
+
+Each task gets its own auction, so different tasks can go to different agents.
+
+### Read the scores
+
+Set `output_type="dict"` (the default) and read the second message, which lists each agent's score:
+
+```python
+swarm = AuctionSwarm(agents=[coder, translator], print_on=False)
+history = swarm.run("Write a Python function that reverses a string.")
+
+for message in history:
+    print(message["role"], "->", message["content"])
+```
+
+The messages are the `User` task, then one from the swarm in the form `Bids: Coder=4.5000, Translator=0.0000`, then the winning agent's response.
+
+## Notes
+
+- Bids are the agents' own estimates. Give each agent a clear `agent_description` and `system_prompt` so the bids reflect real strengths.
+- Because the bidding round runs every agent once, an auction costs one extra model call per agent on top of the winner's run.
+- Agents must support function calling, since the bid is a forced tool call. An agent whose model cannot return a tool call always bids `(0.0, 1.0)`.
+- `AuctionSwarm` changes `tools_list_dictionary` and rebuilds the LLM client of each agent while it runs. Do not use the same agent objects in another structure at the same time.
+
+## Source code
+
+View the [source code on GitHub](https://github.com/kyegomez/swarms/blob/master/swarms/structs/auction_swarm.py).
